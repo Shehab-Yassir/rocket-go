@@ -46,11 +46,26 @@ const schema = z
     TURNSTILE_SECRET_KEY: z.string().min(8).optional(),
     TURNSTILE_SITE_KEY: z.string().min(8).optional(),
 
+    // Uploads: local disk by default, Cloudflare R2 or the database in production deployments.
+    STORAGE_PROVIDER: z.enum(["local", "r2", "database"]).default("local"),
+    UPLOAD_DIR: z.string().optional(),
+    R2_ACCOUNT_ID: z.string().min(1).optional(),
+    R2_BUCKET: z.string().min(1).optional(),
+    R2_ACCESS_KEY_ID: z.string().min(1).optional(),
+    R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),
+
     // Scheduled jobs (Authorization: Bearer $CRON_SECRET) and the one-time administrator setup page.
     CRON_SECRET: z.string().min(16).optional(),
     SETUP_TOKEN: z.string().min(16).optional(),
   })
   .superRefine((env, ctx) => {
+    // R2 needs all four values wherever it is selected, not only in production.
+    if (env.STORAGE_PROVIDER === "r2") {
+      for (const key of ["R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const) {
+        if (!env[key]) ctx.addIssue({ code: "custom", path: [key], message: "required when STORAGE_PROVIDER=r2" });
+      }
+    }
+
     if (env.NODE_ENV !== "production") return;
 
     let host = "";
