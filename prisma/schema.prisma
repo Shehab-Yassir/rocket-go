@@ -999,5 +999,5 @@ model ParentOrder {
 
   @@unique([customerId, idempotencyKey])
   @@index([customerId, createdAt])
-  orders         Order[]
+  suborders      Order[]
 }
