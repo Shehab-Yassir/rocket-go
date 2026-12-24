@@ -4,8 +4,9 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getClientIp } from "@/lib/client-ip";
 import { normalizeEgyptPhone } from "@/lib/auth/phone";
+import { generateSignupNonce } from "@/lib/auth/tokens";
 import { checkPasswordStrength, type PasswordProblem } from "@/lib/auth/password";
-import { authenticate, completePhoneVerification, registerAccount, resendSignupCode } from "@/server/auth/auth-service";
+import { authenticate, completeEmailActivation, registerAccount, resendActivationCode } from "@/server/auth/auth-service";
 import {
   clearPendingPhone,
   createSession,
@@ -52,7 +53,8 @@ const registerSchema = z.object({
   name: z.string().trim().min(2, "اكتب اسمك (حرفان على الأقل).").max(80, "الاسم طويل جداً."),
   phone: z.string().max(30),
   password: z.string().max(200),
-  role: z.enum(["CUSTOMER", "MERCHANT"], { message: "اختر نوع الحساب." }),
+  email: z.string().trim().toLowerCase().email({ message: "اكتب بريداً إلكترونياً صحيحاً." }),
+  role: z.enum(["CUSTOMER", "MERCHANT", "DRIVER"], { message: "اختر نوع الحساب." }),
   consent: z.literal("on", { message: "يجب الموافقة على سياسة الخصوصية للمتابعة." }),
 });
 
@@ -71,12 +73,13 @@ export async function registerAction(_prev: FormState, formData: FormData): Prom
   if (problem) return { fieldErrors: { password: passwordMessages[problem] } };
 
   const result = await registerAccount(
-    { name: parsed.data.name, phone, password: parsed.data.password, role: parsed.data.role },
+    { name: parsed.data.name, phone, email: parsed.data.email, password: parsed.data.password, role: parsed.data.role },
     await getClientIp(),
   );
   if (!result.ok) return { error: result.error === "RATE_LIMITED" ? RATE_LIMITED : "تعذر إرسال رمز التحقق. حاول لاحقاً." };
 
-  await setPendingSignup(phone, result.nonce);
+  // The cookie only remembers which number is waiting; the code itself is checked against the account's email.
+  await setPendingSignup(phone, generateSignupNonce());
   redirect("/verify");
 }
 
@@ -90,7 +93,7 @@ export async function verifyAction(_prev: FormState, formData: FormData): Promis
   if (!/^\d{6}$/.test(code)) return { fieldErrors: { code: "اكتب الرمز المكوّن من 6 أرقام." } };
 
   const ip = await getClientIp();
-  const result = await completePhoneVerification(pending.phone, code, pending.nonce, ip);
+  const result = await completeEmailActivation(pending.phone, code, ip);
   if (!result.ok) {
     if (result.error === "RATE_LIMITED") return { error: RATE_LIMITED };
     if (result.error === "SUSPENDED") return { error: "هذا الحساب موقوف. تواصل مع الدعم." };
@@ -105,8 +108,7 @@ export async function verifyAction(_prev: FormState, formData: FormData): Promis
 export async function resendCodeAction(_prev: FormState, _formData: FormData): Promise<FormState> {
   const pending = await getPendingSignup();
   if (!pending) redirect("/register");
-  const result = await resendSignupCode(pending.phone, pending.nonce, await getClientIp());
-  if (!result.ok && result.reason === "RATE_LIMITED") return { error: RATE_LIMITED };
+  await resendActivationCode(pending.phone, await getClientIp());
   // Same neutral message even when the cooldown suppressed sending.
   return { message: "إذا كان الرقم صحيحاً سيصلك رمز جديد خلال لحظات." };
 }
