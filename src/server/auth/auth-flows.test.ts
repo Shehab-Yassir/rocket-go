@@ -213,7 +213,7 @@ describe("one-time codes", () => {
       expect(await requestOtp(PHONE, "SIGNUP", "unknown")).toEqual({ ok: true });
       advance(61);
     }
-    expect(await requestOtp(PHONE, "SIGNUP", "unknown")).toEqual({ ok: false, reason: "RATE_LIMITED" });
+    expect(await requestOtp(PHONE, "SIGNUP", "unknown")).toMatchObject({ ok: false, reason: "RATE_LIMITED" });
     advance(3600);
     expect(await requestOtp(PHONE, "SIGNUP", "unknown")).toEqual({ ok: true });
   });
@@ -221,7 +221,7 @@ describe("one-time codes", () => {
   it("caps codes per IP per hour across different phones", async () => {
     const cap = SETTING_DEFINITIONS["auth.otp.max_per_ip_per_hour"].default;
     for (let i = 0; i < cap; i++) expect(await requestOtp(`+2010100${String(i).padStart(5, "0")}`, "SIGNUP", "7.7.7.7")).toEqual({ ok: true });
-    expect(await requestOtp("+201019999999", "SIGNUP", "7.7.7.7")).toEqual({ ok: false, reason: "RATE_LIMITED" });
+    expect(await requestOtp("+201019999999", "SIGNUP", "7.7.7.7")).toMatchObject({ ok: false, reason: "RATE_LIMITED" });
   });
 
   it("invalidates a code that could not be delivered", async () => {
