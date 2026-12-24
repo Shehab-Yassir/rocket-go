@@ -396,9 +396,19 @@ describe("administrator login (password + authenticator code)", () => {
     expect(await authenticate({ phone: PHONE, password: PASSWORD, totp: code }, "unknown")).toEqual({ ok: false, error: "INVALID" });
   });
 
-  it("refuses an admin without a configured authenticator, whatever code is sent", async () => {
+  it("needs an authenticator code only from an administrator who has one enrolled", async () => {
+    // No secret enrolled: the password is the only factor, and the sign-in is still audited.
     await createUser({ role: "ADMIN" });
-    expect(await authenticate({ phone: PHONE, password: PASSWORD, totp: "123456" }, "unknown")).toEqual({ ok: false, error: "INVALID" });
+    expect(await authenticate({ phone: PHONE, password: PASSWORD }, "unknown")).toMatchObject({ ok: true, user: { role: "ADMIN" } });
+    expect(auditActions()).toContain("ADMIN_LOGIN");
+
+    // With a secret enrolled the code is mandatory: missing and wrong are both refused, the right one is accepted.
+    const second = "+201077777777";
+    await createUser({ phone: second, role: "ADMIN", totpSecretEnc: encryptSecret(parseEncryptionKey(process.env.DATA_ENCRYPTION_KEY!), secret) });
+    expect(await authenticate({ phone: second, password: PASSWORD }, "unknown")).toEqual({ ok: false, error: "INVALID" });
+    const wrong = currentCode() === "000000" ? "111111" : "000000";
+    expect(await authenticate({ phone: second, password: PASSWORD, totp: wrong }, "unknown")).toEqual({ ok: false, error: "INVALID" });
+    expect(await authenticate({ phone: second, password: PASSWORD, totp: currentCode() }, "unknown")).toMatchObject({ ok: true, user: { role: "ADMIN" } });
   });
 
   it("counts wrong authenticator codes toward the lockout", async () => {
