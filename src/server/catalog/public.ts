@@ -19,11 +19,11 @@ export async function listPublicMerchants(filter: { q?: string; businessType?: s
     },
     orderBy: [{ name: "asc" }],
     take: 100,
-    select: { id: true, name: true, description: true, businessType: true, address: true, openingHours: true },
+    select: { id: true, name: true, description: true, businessType: true, address: true, openingHours: true, imageKey: true },
   });
   return rows.map((r) => {
     const hours = r.openingHours === null ? null : validateOpeningHours(r.openingHours);
-    return { id: r.id, name: r.name, description: r.description, businessType: r.businessType, address: r.address, isOpen: isOpenAt(hours?.ok ? hours.value : null, at) };
+    return { id: r.id, name: r.name, description: r.description, businessType: r.businessType, address: r.address, hasImage: r.imageKey !== null, isOpen: isOpenAt(hours?.ok ? hours.value : null, at) };
   });
 }
 
@@ -41,7 +41,8 @@ export async function getPublicMenu(merchantId: string, filter: { q?: string; ca
     },
     orderBy: [{ category: { sortOrder: "asc" } }, { nameAr: "asc" }],
     take: 300,
-    select: { id: true, nameAr: true, description: true, priceCents: true, isAvailable: true, categoryId: true },
+    select: { id: true, nameAr: true, description: true, priceCents: true, isAvailable: true, categoryId: true, imageKey: true },
   });
-  return { merchant: shop, products };
+  // hasImage is what the public types expect; the storage key itself never leaves the server.
+  return { merchant: shop, products: products.map((p) => ({ id: p.id, nameAr: p.nameAr, description: p.description, priceCents: p.priceCents, isAvailable: p.isAvailable, categoryId: p.categoryId, hasImage: p.imageKey !== null })) };
 }
