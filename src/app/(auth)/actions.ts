@@ -28,6 +28,7 @@ const passwordMessages: Record<PasswordProblem, string> = {
   ALL_DIGITS: "كلمة المرور لا يجب أن تكون أرقاماً فقط.",
   COMMON: "كلمة المرور شائعة وسهلة التخمين.",
   SAME_AS_PHONE: "كلمة المرور لا يجب أن تكون رقم الهاتف.",
+  NEEDS_MIX: "كلمة المرور يجب أن تجمع حروفاً مع أرقام أو رموز.",
 };
 
 function homeFor(role: string): string {
