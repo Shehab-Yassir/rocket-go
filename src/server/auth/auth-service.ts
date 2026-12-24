@@ -9,6 +9,7 @@ import { burnPasswordCheck, hashPassword, verifyPassword } from "@/lib/auth/pass
 import { decryptSecret, parseEncryptionKey } from "@/lib/auth/secret-box";
 import { generateSignupNonce, hashSignupNonce, signupNonceMatches } from "@/lib/auth/tokens";
 import { verifyTotp } from "@/lib/auth/totp";
+import { consumeEmailCode, issueEmailCode } from "./email-codes";
 import { requestOtp, verifyOtp, type OtpRequestResult } from "./otp-service";
 
 export const CONSENT_VERSION = "2026-10-v1";
@@ -18,19 +19,21 @@ export const CONSENT_VERSION = "2026-10-v1";
 export interface RegisterInput {
   name: string;
   phone: string; // already normalized to E.164
+  email: string; // the address the activation code is sent to
   password: string;
-  role: "CUSTOMER" | "MERCHANT";
+  role: "CUSTOMER" | "MERCHANT" | "DRIVER";
 }
 
 /**
  * `nonce` is the secret for the browser that submitted the form. It is returned for EVERY branch (new, pending,
  * already registered) so the response is identical; only the branches that store its hash can ever verify with it.
  */
-export type RegisterResult = { ok: true; nonce: string } | { ok: false; error: "RATE_LIMITED" | "SEND_FAILED" };
+export type RegisterResult = { ok: true } | { ok: false; error: "RATE_LIMITED" | "SEND_FAILED" };
 
 /**
  * The result is identical whether the phone is new, pending or already registered, so this endpoint
  * cannot be used to discover which numbers have accounts. A code is only sent for new/pending accounts.
+ * There is no SMS: the account is activated by the code mailed to its address.
  */
 export async function registerAccount(input: RegisterInput, ip: string): Promise<RegisterResult> {
   const perHour = await getSetting("auth.register.max_per_ip_per_hour");
@@ -38,55 +41,94 @@ export async function registerAccount(input: RegisterInput, ip: string): Promise
     return { ok: false, error: "RATE_LIMITED" };
   }
 
+  const email = input.email.trim().toLowerCase();
   // Hash first so response time is the same for every branch.
   const passwordHash = await hashPassword(input.password);
-  const nonce = generateSignupNonce();
-  const signupNonceHash = hashSignupNonce(nonce);
   const existing = await db.user.findUnique({ where: { phone: input.phone } });
-  let sendCode = false;
+  // An address that already belongs to a usable account is never re-registered and never re-mailed.
+  const emailOwner = await db.user.findFirst({ where: { email, status: { not: "PENDING" } }, select: { id: true } });
+  if (emailOwner) return { ok: true };
 
+  let userId: string | null = null;
   if (!existing) {
     try {
-      await db.user.create({
+      const created = await db.user.create({
         data: {
           phone: input.phone,
+          email,
           name: input.name,
           passwordHash,
           role: input.role,
           status: "PENDING",
           consentVersion: CONSENT_VERSION,
           consentAcceptedAt: new Date(),
-          signupNonceHash,
         },
+        select: { id: true },
       });
-      sendCode = true;
+      userId = created.id;
     } catch (error) {
       // A parallel request created the same phone first: treat as already existing.
       if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
+      return { ok: true };
     }
-  } else if (existing.status === "PENDING" && !existing.phoneVerifiedAt && (existing.role === "CUSTOMER" || existing.role === "MERCHANT")) {
-    // The newest submission replaces an unverified account's details AND its nonce. Verification later requires the
-    // nonce, so an earlier browser (e.g. the real owner's) can no longer finish with someone else's password, and a
-    // stranger who never receives the SMS code can never finish at all.
+  } else if (existing.status === "PENDING" && (existing.role === "CUSTOMER" || existing.role === "MERCHANT")) {
+    // The newest submission replaces an unverified customer/merchant account's details. The older code was mailed to
+    // the older address and stops working, because a code only ever validates for the address it was sent to.
     await db.user.update({
       where: { id: existing.id },
       data: {
         name: input.name,
+        email,
         passwordHash,
         role: input.role,
         consentVersion: CONSENT_VERSION,
         consentAcceptedAt: new Date(),
-        signupNonceHash,
+        signupNonceHash: null,
       },
     });
-    sendCode = true;
+    userId = existing.id;
   }
 
-  if (sendCode) {
-    const result = await requestOtp(input.phone, "SIGNUP", ip);
-    if (!result.ok) return { ok: false, error: result.reason };
-  }
-  return { ok: true, nonce };
+  // No branch above: the account is already active, or it is a pending DRIVER account a shop created. Answer exactly
+  // like a new sign-up and send nothing, so a stranger who knows the number cannot take the account over.
+  if (!userId) return { ok: true };
+
+  const issued = await issueEmailCode(userId, email, "VERIFY_EMAIL", ip);
+  if (!issued.ok) return { ok: false, error: issued.reason };
+  return { ok: true };
+}
+
+// ───────────── Email activation ─────────────
+
+/**
+ * Finish a sign-up with the code mailed to the address. The phone number is a contact detail, not something the
+ * account proves it owns: only the address is verified here, and only a PENDING account can be activated.
+ */
+export async function completeEmailActivation(phone: string, code: string, ip: string): Promise<VerifyResult> {
+  const user = await db.user.findUnique({ where: { phone } });
+  if (!user || user.status !== "PENDING" || !user.email) return { ok: false, error: "INVALID_CODE" };
+
+  // Attempts are counted inside consumeEmailCode, per code, so a wrong guess can never be replayed.
+  const address = await consumeEmailCode(user.id, "VERIFY_EMAIL", code, user.email);
+  if (!address) return { ok: false, error: "INVALID_CODE" };
+
+  await db.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: user.id },
+      data: { status: "ACTIVE", emailVerifiedAt: new Date(), signupNonceHash: null },
+    });
+    await tx.starAccount.upsert({ where: { userId: user.id }, update: {}, create: { userId: user.id } });
+    await writeAudit({ actorId: user.id, action: "USER_EMAIL_VERIFIED", entityType: "User", entityId: user.id, ip }, tx);
+  });
+  return { ok: true, user: { id: user.id, role: user.role } };
+}
+
+/** Re-send the activation code. Neutral for an unknown phone or an account that is already active. */
+export async function resendActivationCode(phone: string, ip: string): Promise<{ ok: true }> {
+  const user = await db.user.findUnique({ where: { phone } });
+  if (!user || user.status !== "PENDING" || !user.email) return { ok: true };
+  await issueEmailCode(user.id, user.email, "VERIFY_EMAIL", ip);
+  return { ok: true };
 }
 
 // ───────────── Phone verification ─────────────
@@ -135,7 +177,8 @@ export async function resendSignupCode(phone: string, nonce: string, ip: string)
 // ───────────── Login ─────────────
 
 export interface LoginInput {
-  phone: string; // normalized
+  phone?: string; // normalized E.164
+  email?: string; // administrators sign in with their email
   password: string;
   totp?: string;
 }
@@ -167,10 +210,16 @@ export async function authenticate(input: LoginInput, ip: string): Promise<Login
     getSetting("auth.login.max_per_ip_per_10min"),
     getSetting("auth.login.max_per_phone_per_10min"),
   ]);
+  const identifier = (input.phone ?? input.email ?? "").trim();
   if (ip !== "unknown" && !(await consumeRateLimit(`login:ip:${ip}`, perIp, 600))) return { ok: false, error: "RATE_LIMITED" };
-  if (!(await consumeRateLimit(`login:phone:${input.phone}`, perPhone, 600))) return { ok: false, error: "RATE_LIMITED" };
+  if (!(await consumeRateLimit(`login:phone:${identifier.toLowerCase()}`, perPhone, 600))) return { ok: false, error: "RATE_LIMITED" };
 
-  const user = await db.user.findUnique({ where: { phone: input.phone } });
+  // One identifier per attempt: the phone number, or the email administrators sign in with.
+  const user = input.phone
+    ? await db.user.findUnique({ where: { phone: input.phone } })
+    : input.email
+      ? await db.user.findUnique({ where: { email: input.email.trim().toLowerCase() } })
+      : null;
   const passwordOk = user ? await verifyPassword(input.password, user.passwordHash) : (await burnPasswordCheck(input.password), false);
 
   if (user?.lockedUntil && user.lockedUntil > new Date()) return { ok: false, error: "INVALID" };
@@ -188,9 +237,10 @@ export async function authenticate(input: LoginInput, ip: string): Promise<Login
     return { ok: false, error: "NEEDS_VERIFICATION", nonce };
   }
 
-  // Administrators must also present a valid authenticator code (replay-protected).
-  if (user.role === "ADMIN") {
-    if (!user.totpSecretEnc || !input.totp) return { ok: false, error: "INVALID" };
+  // An administrator who has enrolled an authenticator must also present a valid code (replay-protected).
+  // An account without one signs in with its password only, and every administrator sign-in is audited below.
+  if (user.role === "ADMIN" && user.totpSecretEnc) {
+    if (!input.totp) return { ok: false, error: "INVALID" };
     let secret: Buffer;
     try {
       secret = decryptSecret(parseEncryptionKey(getEnv().DATA_ENCRYPTION_KEY), user.totpSecretEnc);
@@ -208,6 +258,8 @@ export async function authenticate(input: LoginInput, ip: string): Promise<Login
       data: { lastTotpStep: step },
     });
     if (claimed.count !== 1) return { ok: false, error: "INVALID" };
+  }
+  if (user.role === "ADMIN") {
     await writeAudit({ actorId: user.id, action: "ADMIN_LOGIN", entityType: "User", entityId: user.id, ip });
   }
 
