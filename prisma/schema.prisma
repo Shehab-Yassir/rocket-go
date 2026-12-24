@@ -240,7 +240,7 @@ model Driver {
   createdAt  DateTime @default(now())
 
   user      User             @relation(fields: [userId], references: [id])
-  merchant  Merchant?        @relation(fields: [merchantId], references: [id])
+  merchant  Merchant?        @relation(fields: [merchantId], references: [id], onDelete: Restrict)
   deliveries DeliveryRecord[]
 }
 
