@@ -202,6 +202,7 @@ model Merchant {
   products        Product[]
   drivers         Driver[]
   orders          Order[]
+  settlements     CommissionSettlement[]
 
   @@index([status])
 }
@@ -336,11 +337,12 @@ model PlatformSettingVersion {
 
 // Which payment methods customers can use. Disabled until an admin enables them.
 model PaymentMethodConfig {
-  code      String   @id // "vodafone_cash" | "instapay"
-  nameAr    String
-  isEnabled Boolean  @default(false)
-  sortOrder Int      @default(0)
-  updatedAt DateTime @updatedAt
+  code           String   @id // "vodafone_cash" | "instapay"
+  nameAr         String
+  isEnabled      Boolean  @default(false)
+  sortOrder      Int      @default(0)
+  receiverNumber String? // receiving wallet/IBAN number; DB CHECK (^[0-9+]{8,20}$)
+  updatedAt      DateTime @updatedAt
 }
 
 // Append-only platform commission history per merchant tier (REGULAR = Basic, BUSINESS = Premium).
@@ -557,3 +559,79 @@ model AuditLog {
 // (SELECT ... FOR UPDATE, fixed order to avoid deadlock), recheck balance >= required,
 // insert both ledger entries, update balances, set order.starsChargedAt and orderStatus.
 // The unique (accountId, orderId, reason) constraint makes a double charge impossible.
+
+// ───────────── Notifications ─────────────
+
+// In-app notification for one user. The DB has no FK on userId, and dedupeKey is unique so a
+// retried action can never notify the same person twice.
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String
+  data      Json?
+  dedupeKey String    @unique
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt, createdAt])
+}
+
+// ───────────── Merchant commission settlements (monthly statements) ─────────────
+
+enum SettlementStatus {
+  ISSUED
+  PAID
+}
+
+enum SettlementLineKind {
+  ORDER
+  ADJUSTMENT
+}
+
+// One statement per merchant per Cairo month ("YYYY-MM"). Figures are frozen by DB triggers and a
+// paid statement can never change; only the payment columns move (prisma/manual/006).
+model CommissionSettlement {
+  id               String           @id @default(cuid())
+  merchantId       String
+  monthKey         String // "YYYY-MM"
+  periodStart      DateTime
+  periodEnd        DateTime
+  orderCount       Int
+  baseCents        Int
+  commissionCents  Int
+  adjustmentCents  Int
+  netDueCents      Int
+  status           SettlementStatus @default(ISSUED)
+  issuedAt         DateTime         @default(now())
+  issuedById       String?
+  paidAt           DateTime?
+  paidById         String?
+  paymentReference String?
+  createdAt        DateTime         @default(now())
+
+  merchant Merchant                   @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  lines    CommissionSettlementLine[]
+
+  @@unique([merchantId, monthKey])
+  @@index([monthKey, status])
+}
+
+// One line per order per kind; the unique key is what makes a double charge impossible.
+// Lines are append-only (DB trigger).
+model CommissionSettlementLine {
+  id              String             @id @default(cuid())
+  settlementId    String
+  orderId         String
+  kind            SettlementLineKind
+  baseCents       Int
+  commissionBp    Int
+  commissionCents Int
+  createdAt       DateTime           @default(now())
+
+  settlement CommissionSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, kind])
+  @@index([settlementId])
+}
