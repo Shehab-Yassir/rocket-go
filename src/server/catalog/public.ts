@@ -1,6 +1,7 @@
 import "server-only";
 import { db } from "@/lib/db";
 import { isOpenAt, validateOpeningHours } from "@/lib/catalog/opening-hours";
+import { parseSocialLinks, type SocialLinks } from "@/lib/catalog/shop-contact";
 
 /**
  * Customer-facing catalog reads (the browsing UI arrives in Phase 4). Only APPROVED merchants, only products that
@@ -45,4 +46,18 @@ export async function getPublicMenu(merchantId: string, filter: { q?: string; ca
   });
   // hasImage is what the public types expect; the storage key itself never leaves the server.
   return { merchant: shop, products: products.map((p) => ({ id: p.id, nameAr: p.nameAr, description: p.description, priceCents: p.priceCents, isAvailable: p.isAvailable, categoryId: p.categoryId, hasImage: p.imageKey !== null })) };
+}
+
+/**
+ * Public contact details of one shop: the business phone, the extra contact numbers an admin set, and the social
+ * links. Only APPROVED shops with an ACTIVE owner are visible, exactly like the catalog reads above.
+ */
+export async function getPublicShopContact(merchantId: string): Promise<{ phones: string[]; social: SocialLinks } | null> {
+  const shop = await db.merchant.findFirst({
+    where: { id: merchantId, status: "APPROVED", owner: { status: "ACTIVE" } },
+    select: { phone: true, contactPhones: true, socialLinks: true },
+  });
+  if (!shop) return null;
+  const phones = [...(shop.phone ? [shop.phone] : []), ...shop.contactPhones];
+  return { phones: [...new Set(phones)], social: parseSocialLinks(shop.socialLinks) };
 }
