@@ -166,6 +166,7 @@ export function createFakeDb() {
     ["phone"],
   );
   const otpCode = new FakeTable("otpCode", () => ({ attempts: 0, consumedAt: null }));
+  const emailCode = new FakeTable("emailCode", () => ({ attempts: 0, consumedAt: null }));
   const rateLimitHit = new FakeTable("rateLimitHit");
   const baseSession = new FakeTable("session", () => ({ ip: null, userAgent: null }), ["tokenHash"]);
   const starAccount = new FakeTable("starAccount", () => ({ balance: 0 }), ["userId"]);
@@ -184,7 +185,7 @@ export function createFakeDb() {
     },
   });
 
-  const tables = { user, otpCode, rateLimitHit, session, starAccount, auditLog, platformSettingVersion, adminPermission };
+  const tables = { user, otpCode, emailCode, rateLimitHit, session, starAccount, auditLog, platformSettingVersion, adminPermission };
   const fake = {
     ...tables,
     async $transaction<T>(fn: (tx: typeof tables) => Promise<T>): Promise<T> {

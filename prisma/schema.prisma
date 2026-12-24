@@ -97,6 +97,10 @@ enum StarReason {
   ORDER_CHARGE
   ORDER_REFUND
   ADMIN_CORRECTION
+  DAILY_CHARGE
+  MONTHLY_REWARD
+  PLAN_GRANT
+  OFFER_EXTENSION
 }
 
 // ───────────── Users, auth, permissions ─────────────
@@ -129,6 +133,9 @@ model User {
   driverProfile  Driver?
   starAccount    StarAccount?
   orders         Order[]           @relation("CustomerOrders")
+  emailCodes          EmailCode[]
+  adminRecoveryCodes  AdminRecoveryCode[]
+  avatar              UserAvatar?
 }
 
 model OtpCode {
@@ -194,6 +201,9 @@ model Merchant {
   lat             Float?
   lng             Float?
   openingHours    Json? // see src/lib/catalog/opening-hours.ts; null = no schedule set
+  imageKey        String? // storage key for the shop picture
+  contactPhones   String[]       @default([]) // extra contact numbers set by an admin
+  socialLinks     Json? // social links set by an admin
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
@@ -202,8 +212,12 @@ model Merchant {
   products        Product[]
   drivers         Driver[]
   orders          Order[]
+  settlements     CommissionSettlement[]
 
   @@index([status])
+  membership          Membership?
+  membershipPurchases MembershipPurchase[]
+  offers              Offer[]
 }
 
 // Configurable list of business kinds (restaurant, shop, ...). Admins add or hide kinds; nothing is a code enum.
@@ -221,12 +235,12 @@ model BusinessType {
 model Driver {
   id         String   @id @default(cuid())
   userId     String   @unique
-  merchantId String
+  merchantId String? // null = independent driver (migration 20261102180000_independent_drivers)
   isActive   Boolean  @default(true)
   createdAt  DateTime @default(now())
 
   user      User             @relation(fields: [userId], references: [id])
-  merchant  Merchant         @relation(fields: [merchantId], references: [id])
+  merchant  Merchant?        @relation(fields: [merchantId], references: [id], onDelete: Restrict)
   deliveries DeliveryRecord[]
 }
 
@@ -270,6 +284,7 @@ model Product {
 
   @@index([merchantId, isAvailable])
   @@index([categoryId])
+  offerProducts       OfferProduct[]
 }
 
 // ───────────── Addresses and delivery pricing ─────────────
@@ -336,11 +351,12 @@ model PlatformSettingVersion {
 
 // Which payment methods customers can use. Disabled until an admin enables them.
 model PaymentMethodConfig {
-  code      String   @id // "vodafone_cash" | "instapay"
-  nameAr    String
-  isEnabled Boolean  @default(false)
-  sortOrder Int      @default(0)
-  updatedAt DateTime @updatedAt
+  code           String   @id // "vodafone_cash" | "instapay"
+  nameAr         String
+  isEnabled      Boolean  @default(false)
+  sortOrder      Int      @default(0)
+  receiverNumber String? // receiving wallet/IBAN number; DB CHECK (^[0-9+]{8,20}$)
+  updatedAt      DateTime @updatedAt
 }
 
 // Append-only platform commission history per merchant tier (REGULAR = Basic, BUSINESS = Premium).
@@ -445,6 +461,9 @@ model Order {
   @@index([customerId, createdAt])
   @@index([merchantId, orderStatus])
   @@index([orderStatus, paymentStatus])
+  parentOrderId  String?
+  parentOrder    ParentOrder? @relation(fields: [parentOrderId], references: [id], onDelete: SetNull)
+  @@index([parentOrderId])
 }
 
 model OrderItem {
@@ -458,6 +477,8 @@ model OrderItem {
   lineTotalCents Int
   order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product        Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  offerId            String?
+  unitDiscountCents  Int      @default(0)
 }
 
 // Append-only history of every state change.
@@ -557,3 +578,427 @@ model AuditLog {
 // (SELECT ... FOR UPDATE, fixed order to avoid deadlock), recheck balance >= required,
 // insert both ledger entries, update balances, set order.starsChargedAt and orderStatus.
 // The unique (accountId, orderId, reason) constraint makes a double charge impossible.
+
+// ───────────── Notifications ─────────────
+
+// In-app notification for one user. The DB has no FK on userId, and dedupeKey is unique so a
+// retried action can never notify the same person twice.
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String
+  data      Json?
+  dedupeKey String    @unique
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt, createdAt])
+}
+
+// ───────────── Merchant commission settlements (monthly statements) ─────────────
+
+enum SettlementStatus {
+  ISSUED
+  PAID
+}
+
+enum SettlementLineKind {
+  ORDER
+  ADJUSTMENT
+}
+
+// One statement per merchant per Cairo month ("YYYY-MM"). Figures are frozen by DB triggers and a
+// paid statement can never change; only the payment columns move (prisma/manual/006).
+model CommissionSettlement {
+  id               String           @id @default(cuid())
+  merchantId       String
+  monthKey         String // "YYYY-MM"
+  periodStart      DateTime
+  periodEnd        DateTime
+  orderCount       Int
+  baseCents        Int
+  commissionCents  Int
+  adjustmentCents  Int
+  netDueCents      Int
+  status           SettlementStatus @default(ISSUED)
+  issuedAt         DateTime         @default(now())
+  issuedById       String?
+  paidAt           DateTime?
+  paidById         String?
+  paymentReference String?
+  createdAt        DateTime         @default(now())
+
+  merchant Merchant                   @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  lines    CommissionSettlementLine[]
+
+  @@unique([merchantId, monthKey])
+  @@index([monthKey, status])
+}
+
+// One line per order per kind; the unique key is what makes a double charge impossible.
+// Lines are append-only (DB trigger).
+model CommissionSettlementLine {
+  id              String             @id @default(cuid())
+  settlementId    String
+  orderId         String
+  kind            SettlementLineKind
+  baseCents       Int
+  commissionBp    Int
+  commissionCents Int
+  createdAt       DateTime           @default(now())
+
+  settlement CommissionSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, kind])
+  @@index([settlementId])
+}
+
+// ───────────── Plans, memberships, offers, contest, complaints (DB: migrations 2026-10-30 .. 2026-11-11) ─────────────
+
+enum PlanAudience {
+  CUSTOMER
+  DRIVER
+  MERCHANT
+}
+
+enum PurchaseStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum OfferStatus {
+  ACTIVE
+  STOPPED
+}
+
+enum OfferDiscountType {
+  PERCENT
+  FIXED
+}
+
+enum ContestAwardStatus {
+  PROPOSED
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum ComplaintStatus {
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum EmailCodePurpose {
+  VERIFY_EMAIL
+  PASSWORD_RESET
+}
+
+model EmailCode {
+  id         String           @id @default(cuid())
+  userId     String
+  email      String
+  purpose    EmailCodePurpose
+  codeHash   String
+  attempts   Int              @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, createdAt])
+}
+
+model AdminRecoveryCode {
+  id        String    @id @default(cuid())
+  userId    String
+  codeHash  String    @unique
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, usedAt])
+}
+
+model UserAvatar {
+  userId    String   @id
+  bytes     Bytes
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model StoredFile {
+  key       String   @id
+  bytes     Bytes
+  createdAt DateTime @default(now())
+}
+
+model LegalPage {
+  slug         String    @id
+  title        String
+  body         String
+  version      Int       @default(1)
+  approvedAt   DateTime?
+  approvedById String?
+  updatedAt    DateTime  @updatedAt
+  updatedById  String?
+}
+
+model ReceiptUpload {
+  id          String    @id @default(cuid())
+  orderId     String?
+  uploaderId  String
+  storageKey  String    @unique
+  contentType String
+  sizeBytes   Int
+  sha256      String
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([orderId, uploaderId])
+  @@index([sha256])
+}
+
+model Complaint {
+  id            String          @id @default(cuid())
+  orderId       String
+  customerId    String
+  merchantId    String
+  subject       String
+  details       String
+  status        ComplaintStatus @default(OPEN)
+  adminResponse String?
+  handledById   String?
+  handledAt     DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([orderId])
+}
+
+model ContestAward {
+  id               String             @id @default(cuid())
+  monthKey         String
+  rank             Int
+  userId           String
+  prizeCents       Int
+  basisNote        String
+  status           ContestAwardStatus @default(PROPOSED)
+  proposedById     String
+  decidedById      String?
+  decidedAt        DateTime?
+  decisionNote     String?
+  paidById         String?
+  paidAt           DateTime?
+  paymentReference String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([monthKey, status])
+  @@index([userId])
+}
+
+model ContestExclusion {
+  id             String   @id @default(cuid())
+  monthKey       String
+  userId         String
+  reason         String
+  excludedById   String
+  createdAt      DateTime @default(now())
+
+  @@unique([monthKey, userId])
+}
+
+model MembershipPlan {
+  id           String       @id @default(cuid())
+  code         String       @unique
+  nameAr       String
+  priceCents   Int
+  tier         MerchantTier
+  durationDays Int          @default(30)
+  isActive     Boolean      @default(true)
+  sortOrder    Int          @default(0)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  memberships Membership[]
+  purchases   MembershipPurchase[]
+}
+
+model Membership {
+  id                 String       @id @default(cuid())
+  merchantId         String       @unique
+  planId             String
+  grantedTier        MerchantTier
+  startsAt           DateTime
+  expiresAt          DateTime
+  tierRevertedAt     DateTime?
+  reminderSentAt     DateTime?
+  expiredNotifiedAt  DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  merchant Merchant       @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  plan     MembershipPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([expiresAt])
+}
+
+model MembershipPurchase {
+  id               String         @id @default(cuid())
+  merchantId       String
+  planId           String
+  priceCentsSnap   Int
+  tierSnap         MerchantTier
+  durationDaysSnap Int
+  method           String
+  referenceNo      String
+  receiptUploadId  String         @unique
+  status           PurchaseStatus @default(PENDING)
+  decidedById      String?
+  decidedAt        DateTime?
+  rejectReason     String?
+  flagged          Boolean        @default(false)
+  flagReason       String?
+  createdAt        DateTime       @default(now())
+
+  merchant Merchant       @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  plan     MembershipPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([merchantId, createdAt])
+  @@index([status, createdAt])
+  @@index([method, referenceNo])
+}
+
+model Plan {
+  id          String       @id @default(cuid())
+  code        String       @unique
+  audience    PlanAudience
+  nameAr      String
+  priceCents  Int
+  baseStars   Int
+  bonusStars  Int          @default(0)
+  offerQuota  Int?
+  isActive    Boolean      @default(true)
+  sortOrder   Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  subscriptions Subscription[]
+  purchases     PlanPurchase[]
+}
+
+model Subscription {
+  id                String    @id @default(cuid())
+  userId            String    @unique
+  planId            String
+  startsAt          DateTime
+  expiresAt         DateTime
+  reminderSentAt    DateTime?
+  expiredNotifiedAt DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  plan Plan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([expiresAt])
+}
+
+model PlanPurchase {
+  id              String         @id @default(cuid())
+  userId          String
+  planId          String
+  priceCentsSnap  Int
+  baseStarsSnap   Int
+  bonusStarsSnap  Int
+  method          String
+  referenceNo     String
+  receiptUploadId String         @unique
+  status          PurchaseStatus @default(PENDING)
+  decidedById     String?
+  decidedAt       DateTime?
+  rejectReason    String?
+  flagged         Boolean        @default(false)
+  flagReason      String?
+  createdAt       DateTime       @default(now())
+
+  plan Plan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([method, referenceNo])
+}
+
+model Offer {
+  id            String             @id @default(cuid())
+  merchantId    String
+  title         String
+  description   String?
+  startsAt      DateTime
+  endsAt        DateTime
+  status        OfferStatus        @default(ACTIVE)
+  stoppedAt     DateTime?
+  stoppedById   String?
+  stopReason    String?
+  discountType  OfferDiscountType?
+  discountValue Int?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  merchant   Merchant         @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  extensions OfferExtension[]
+  products   OfferProduct[]
+
+  @@index([merchantId, status, endsAt])
+  @@index([status, endsAt])
+}
+
+model OfferExtension {
+  id             String   @id @default(cuid())
+  offerId        String
+  hours          Int
+  starsCharged   Int
+  actorId        String
+  idempotencyKey String
+  createdAt      DateTime @default(now())
+
+  offer Offer @relation(fields: [offerId], references: [id], onDelete: Restrict)
+
+  @@unique([offerId, idempotencyKey])
+}
+
+model OfferProduct {
+  offerId   String
+  productId String
+
+  offer   Offer   @relation(fields: [offerId], references: [id], onDelete: Restrict)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@id([offerId, productId])
+  @@index([productId])
+}
+
+model ParentOrder {
+  id             String   @id @default(cuid())
+  number         Int      @unique @default(autoincrement())
+  customerId     String
+  idempotencyKey String
+  subtotalCents  Int
+  deliveryFeeCents Int
+  totalCents     Int
+  addressSnap    Json
+  createdAt      DateTime @default(now())
+
+  @@unique([customerId, idempotencyKey])
+  @@index([customerId, createdAt])
+  suborders      Order[]
+}

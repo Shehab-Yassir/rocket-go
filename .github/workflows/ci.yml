@@ -37,9 +37,12 @@ jobs:
       - name: Create schema and database-level protections
         run: |
           npx prisma db push --skip-generate
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/manual/001_constraints_and_triggers.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/manual/002_phase2_append_only.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/manual/003_phase3_catalog.sql
+          # Every manual file is part of the database contract (constraints, triggers, append-only rules),
+          # so all of them are applied, in order, before the integration tests run.
+          for f in prisma/manual/*.sql; do
+            echo "applying $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
       - name: Integration tests (real PostgreSQL)
         run: npm run test:integration
         env:
